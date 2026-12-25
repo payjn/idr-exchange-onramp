@@ -1,6 +1,8 @@
 import { namesMatch } from './names.js';
 
 const METHODS = new Set(['va', 'qris', 'ewallet']);
+// Sent, or possibly sent: only these can receive a final status.
+const IN_FLIGHT = new Set(['sending', 'sent', 'unknown_outcome', 'retry_needs_approval']);
 const isAmount = (n) => Number.isSafeInteger(n) && n > 0;
 
 // Volatile single-process ledger for illustration only. Production systems
@@ -85,16 +87,24 @@ export class DemoRupiahLedger {
     const wd = this.withdrawals.get(withdrawalRef);
     if (!wd) throw new Error('Unknown withdrawal');
     if (wd.status !== 'reserved') return { status: wd.status };
+    // Claim before the first await, so two calls at the same moment send once.
+    // In production: UPDATE ... WHERE status = 'reserved', then check the row count.
+    wd.status = 'sending';
+    wd.sends += 1;
     try {
-      wd.sends += 1;
       const r = await provider.createPayout({ merchantRef: wd.withdrawalRef,
         amount: wd.amount, destination: wd.destination });
-      wd.status = 'sent';
       wd.providerRef = r.providerRef;
-      return { status: 'sent' };
+      // A final status can arrive before this response: never overwrite it.
+      if (wd.status === 'sending') wd.status = 'sent';
+      return { status: wd.status };
     } catch (err) {
+      // Any error can hide an accepted payout. Keep the balance reserved and
+      // never return to 'reserved', or the next call would send it again.
+      if (wd.status === 'sending') wd.status = 'unknown_outcome';
       if (err?.code !== 'TIMEOUT') throw err;
       const s = await provider.getPayout(wd.withdrawalRef);
+      if (wd.status !== 'unknown_outcome') return { status: wd.status };
       if (s.status === 'NOT_FOUND') {
         wd.status = 'retry_needs_approval';
         return { status: wd.status };
@@ -105,12 +115,15 @@ export class DemoRupiahLedger {
     }
   }
 
-  // 5. Close on a final status. Release the balance only on confirmed failure.
-  finalizeWithdrawal(withdrawalRef, finalStatus) {
-    const wd = this.withdrawals.get(withdrawalRef);
-    if (!wd || wd.status !== 'sent') throw new Error('Withdrawal not in flight');
-    if (finalStatus === 'demo_success') wd.status = 'paid';
-    else if (finalStatus === 'demo_failed') {
+  // 5. Close on a final status from a verified callback or status query.
+  //    Release the balance only on confirmed failure: a forged or guessed
+  //    "failed" would return money that has already been paid out.
+  finalizeWithdrawal(event) {
+    if (!event || event.verified !== true) throw new Error('Unverified event');
+    const wd = this.withdrawals.get(event.withdrawalRef);
+    if (!wd || !IN_FLIGHT.has(wd.status)) throw new Error('Withdrawal not in flight');
+    if (event.status === 'demo_success') wd.status = 'paid';
+    else if (event.status === 'demo_failed') {
       wd.status = 'failed';
       this.users.get(wd.userId).balance += wd.amount;
     } else throw new Error('Not a final status');

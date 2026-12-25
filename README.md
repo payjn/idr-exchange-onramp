@@ -63,7 +63,8 @@ node --test
 | Withdrawal larger than the available balance | `rejected`: `insufficient_balance`. |
 | Payout request times out | Query the same reference; if it exists, wait for the final status. |
 | Query says the payout does not exist | `retry_needs_approval`; a person approves any replacement. |
-| Final status is failure | Release the reserved balance. |
+| Payout request fails in any other way, such as a dropped connection | `unknown_outcome`: keep the balance reserved, never send again, check the reference. |
+| Final status is failure, from a verified callback or status query | Release the reserved balance. |
 
 Name comparison is a conservative review signal, not identity verification.
 

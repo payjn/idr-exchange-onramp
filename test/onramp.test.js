@@ -87,10 +87,84 @@ test('confirmed failure releases the reserved balance; success does not', async 
   const ok = { createPayout: async () => ({ providerRef: 'PO-2' }), getPayout: async () => ({}) };
   const w1 = l.requestWithdrawal({ userId: 'u1', amount: 300_000, destination: dest });
   await l.sendWithdrawal(w1.withdrawalRef, ok);
-  l.finalizeWithdrawal(w1.withdrawalRef, 'demo_failed');
+  l.finalizeWithdrawal({ verified: true, withdrawalRef: w1.withdrawalRef, status: 'demo_failed' });
   assert.equal(l.balance('u1'), 2_000_000);
   const w2 = l.requestWithdrawal({ userId: 'u1', amount: 300_000, destination: dest });
   await l.sendWithdrawal(w2.withdrawalRef, ok);
-  l.finalizeWithdrawal(w2.withdrawalRef, 'demo_success');
+  l.finalizeWithdrawal({ verified: true, withdrawalRef: w2.withdrawalRef, status: 'demo_success' });
   assert.equal(l.balance('u1'), 1_700_000);
+});
+
+function reserved() {
+  const { l, paid } = setup();
+  l.creditDeposit(paid);
+  const { withdrawalRef } = l.requestWithdrawal({ userId: 'u1', amount: 500_000,
+    destination: { type: 'bank', bank: 'DEMO', account: 'demo-acct', holderName: 'Siti Rahmawati' } });
+  return { l, withdrawalRef };
+}
+
+test('two send calls at the same moment create one payout', async () => {
+  const { l, withdrawalRef } = reserved();
+  let creates = 0;
+  const provider = { createPayout: async () => {
+    creates += 1;
+    await new Promise((resolve) => setImmediate(resolve));
+    return { providerRef: 'DEMO-P-1' };
+  } };
+  await Promise.all([l.sendWithdrawal(withdrawalRef, provider), l.sendWithdrawal(withdrawalRef, provider)]);
+  assert.equal(creates, 1);
+});
+
+test('a dropped connection never sends again and keeps the balance reserved', async () => {
+  const { l, withdrawalRef } = reserved();
+  let creates = 0;
+  const provider = { createPayout: async () => {
+    creates += 1;
+    throw Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+  } };
+  await assert.rejects(l.sendWithdrawal(withdrawalRef, provider));
+  assert.deepEqual(await l.sendWithdrawal(withdrawalRef, provider), { status: 'unknown_outcome' });
+  assert.equal(creates, 1);
+  assert.equal(l.balance('u1'), 1_500_000);
+});
+
+test('a failed status query after a timeout never sends again', async () => {
+  const { l, withdrawalRef } = reserved();
+  let creates = 0;
+  const provider = {
+    createPayout: async () => { creates += 1; throw Object.assign(new Error('timeout'), { code: 'TIMEOUT' }); },
+    getPayout: async () => { throw new Error('query failed'); },
+  };
+  await assert.rejects(l.sendWithdrawal(withdrawalRef, provider));
+  assert.deepEqual(await l.sendWithdrawal(withdrawalRef, provider), { status: 'unknown_outcome' });
+  assert.equal(creates, 1);
+});
+
+test('an unverified final status never releases the balance, and a final status applies once', async () => {
+  const { l, withdrawalRef } = reserved();
+  await l.sendWithdrawal(withdrawalRef, { createPayout: async () => ({ providerRef: 'DEMO-P-1' }) });
+  const failed = { withdrawalRef, status: 'demo_failed' };
+  assert.throws(() => l.finalizeWithdrawal(failed), /Unverified/);
+  assert.equal(l.balance('u1'), 1_500_000);
+  l.finalizeWithdrawal({ ...failed, verified: true });
+  assert.throws(() => l.finalizeWithdrawal({ ...failed, verified: true }), /not in flight/);
+  assert.equal(l.balance('u1'), 2_000_000);
+});
+
+test('a final status that arrives before the send response is kept and applies once', async () => {
+  for (const code of [undefined, 'ECONNRESET', 'TIMEOUT']) {
+    const { l, withdrawalRef } = reserved();
+    const failed = { verified: true, withdrawalRef, status: 'demo_failed' };
+    const provider = {
+      createPayout: async () => {
+        l.finalizeWithdrawal(failed);
+        if (code) throw Object.assign(new Error(code), { code });
+        return { providerRef: 'DEMO-P-1' };
+      },
+      getPayout: async () => ({ status: 'PROCESSING', providerRef: 'DEMO-P-1' }),
+    };
+    await l.sendWithdrawal(withdrawalRef, provider).catch(() => {});
+    assert.throws(() => l.finalizeWithdrawal(failed), /not in flight/);
+    assert.equal(l.balance('u1'), 2_000_000);
+  }
 });
