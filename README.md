@@ -68,6 +68,55 @@ node --test
 
 Name comparison is a conservative review signal, not identity verification.
 
+## A user paid, but the balance did not change
+
+This is a common support ticket for rupiah deposits. Work
+through it in this order:
+
+1. **Find the original deposit** by your own reference. If the user only sends a
+   receipt, match it by user, amount, method and time. If more than one deposit
+   matches, or it belongs to another user, send it to review.
+2. **Look at your own records first.** If the deposit is already credited, show
+   the user the balance history. If it is waiting in the review queue, finish
+   the review.
+3. **Query the route that issued the VA number or QRIS code**, using the same
+   reference. Another provider cannot see this payment.
+4. **If the payment is confirmed**, credit it through the same function your
+   callback uses, so a late callback becomes a duplicate and not a second credit.
+5. **If it is not confirmed but the user has a receipt**, keep the order open and
+   ask the provider to check the receipt. A receipt alone never credits a
+   balance. Credit only from a verified callback or a status query your own
+   server sends to the provider.
+6. **Do not ask the user to pay again** until the first payment is resolved.
+
+`src/stuck.js` turns these steps into one decision, tested in
+`test/stuck.test.js`:
+
+| What you find | Next step |
+| --- | --- |
+| No matching deposit | `find_original_order` |
+| Already credited | `show_balance_history` |
+| In the review queue | `finish_review` |
+| Route says paid | `credit_through_normal_path` (amount, payer name and expiry are still checked) |
+| Route says still pending | `keep_order_open` |
+| Route has no such order, or says failed, expired or anything unexpected | `check_receipt_with_provider` |
+| Query failed or timed out | `query_same_route_again` |
+
+The last row matters: no answer does not mean the user did not pay. Wait before
+querying again, and contact the provider if there is still no result.
+
+### When one method or bank is down
+
+- Hide the affected method for **new** deposits and show the ones that still
+  work, such as another VA bank, QRIS, an e-wallet or a second provider.
+- Keep existing orders on the route that issued them. Do not move an open
+  deposit to another provider.
+- Store the route with every deposit, so support knows where to query.
+- Tell users on the deposit page which method is affected.
+
+More on running two providers:
+[a second IDR route for forex brokers and crypto exchanges](https://www.payjn.com/guides/indonesia-forex-crypto-exchange-second-idr-route/).
+
 ## Launch tests
 
 The tests in `test/onramp.test.js` follow the six launch tests in the article:
